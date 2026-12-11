@@ -1,38 +1,117 @@
-#!/bin/bash
+#!/bin/sh
 
 # ==============================================================================
 # SYNOPSIS
-#   Self-installing disk space monitor that triggers terminal broadcasts (wall) 
-#   and syslog alerts at 50%, 80%, and 90% utilization.
+#   Universal cross-distro disk space monitor (POSIX /bin/sh).
+#   Self-installs to /usr/local/sbin, enables cron across systemd/OpenRC/SysV,
+#   and triggers terminal broadcasts + syslog/journald alerts at 50%, 80%, 90%.
 # ==============================================================================
 
-# 1. Self-Installation Logic (Run once to set up persistence)
-SCRIPT_PATH=$(readlink -f "$0")
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
 
-# Ensure the script is executable
-chmod +x "$SCRIPT_PATH"
-
-# Check if the cron job already exists in the root crontab
-if ! crontab -l 2>/dev/null | grep -q "$SCRIPT_PATH"; then
-    echo -e "\e[32mScheduled task not found. Installing cron job to run every 3 minutes...\e[0m"
-    
-    # Append the job, redirecting output to null so cron doesn't email the instruction block
-    (crontab -l 2>/dev/null; echo "*/3 * * * * $SCRIPT_PATH > /dev/null 2>&1") | crontab -
-    
-    echo -e "\e[32mInstallation complete. The script will now run automatically.\e[0m"
+# Ensure root privileges
+if [ "$(id -u)" -ne 0 ]; then
+    printf "\033[31mError: Run this script as root (sudo).\033[0m\n" >&2
+    exit 1
 fi
 
-# 2. Disk Monitoring Logic
-df -P | grep '^/dev/' | while read -r line; do
-    percentUsed=$(echo "$line" | awk '{print $5}' | sed 's/%//g')
-    mountPoint=$(echo "$line" | awk '{print $6}')
-    
+# 1. Self-Installation Logic (Copy to permanent path & set up cron persistence)
+INSTALL_PATH="/usr/local/sbin/ccdc_disk_monitor.sh"
+CURRENT_PATH=$(readlink -f "$0" 2>/dev/null || realpath "$0" 2>/dev/null || echo "$0")
+
+if [ "$CURRENT_PATH" != "$INSTALL_PATH" ]; then
+    mkdir -p /usr/local/sbin
+    cp "$CURRENT_PATH" "$INSTALL_PATH"
+fi
+chmod 755 "$INSTALL_PATH"
+
+# Ensure cron daemon is active across distros (Debian/Ubuntu, RHEL/Fedora, Arch, Alpine)
+ensure_cron_running() {
+    if command -v systemctl >/dev/null 2>&1; then
+        for svc in cron crond cronie; do
+            if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 || [ -f "/lib/systemd/system/${svc}.service" ] || [ -f "/usr/lib/systemd/system/${svc}.service" ]; then
+                systemctl enable --now "$svc" >/dev/null 2>&1
+                break
+            fi
+        done
+    elif command -v rc-service >/dev/null 2>&1; then
+        rc-update add crond default >/dev/null 2>&1
+        rc-service crond start >/dev/null 2>&1
+    elif command -v service >/dev/null 2>&1; then
+        service cron start >/dev/null 2>&1 || service crond start >/dev/null 2>&1
+    fi
+}
+
+if command -v crontab >/dev/null 2>&1; then
+    ensure_cron_running
+    if ! crontab -l 2>/dev/null | grep -Fq "$INSTALL_PATH"; then
+        printf "\033[32mScheduled task not found. Installing cron job to run every 3 minutes...\033[0m\n"
+        (crontab -l 2>/dev/null; echo "*/3 * * * * $INSTALL_PATH >/dev/null 2>&1") | crontab -
+        printf "\033[32mInstallation complete. Installed permanently at %s\033[0m\n" "$INSTALL_PATH"
+    fi
+elif [ -d /etc/cron.d ]; then
+    ensure_cron_running
+    if [ ! -f /etc/cron.d/ccdc_disk_monitor ]; then
+        printf "*/3 * * * * root %s >/dev/null 2>&1\n" "$INSTALL_PATH" > /etc/cron.d/ccdc_disk_monitor
+        chmod 644 /etc/cron.d/ccdc_disk_monitor
+        printf "\033[32mInstalled via /etc/cron.d/ccdc_disk_monitor (crontab binary missing).\033[0m\n"
+    fi
+else
+    printf "\033[33mWarning: No cron implementation found! Install cronie/cron for scheduled persistence.\033[0m\n" >&2
+fi
+
+# Reliable terminal broadcast (handles missing wall AND modern utmp-less SSH pts sessions)
+broadcast_alert() {
+    msg="$1"
+    host=$(hostname 2>/dev/null || uname -n)
+    now=$(date '+%Y-%m-%d %H:%M:%S')
+    banner=$(printf "\n\007Broadcast message from CCDC_Disk_Monitor@%s (%s):\n\n%s\n\n" "$host" "$now" "$msg")
+
+    sent_pts=0
+    for pts in /dev/pts/[0-9]* /dev/tty[1-9]; do
+        if [ -c "$pts" ] && [ -w "$pts" ]; then
+            printf "%s" "$banner" > "$pts" 2>/dev/null &
+            sent_pts=1
+        fi
+    done
+    wait
+
+    # Fallback to wall if no writable pts/tty character devices were matched
+    if [ "$sent_pts" -eq 0 ] && command -v wall >/dev/null 2>&1; then
+        printf "%s\n" "$msg" | wall 2>/dev/null
+    fi
+}
+
+# 2. Disk Monitoring Logic (df -PT works identically on GNU coreutils and BusyBox)
+# Filters out virtual, memory, optical/ISO, and Ubuntu Snap squashfs/loop mounts
+df -PT 2>/dev/null | awk 'NR > 1 {
+    fs   = $1
+    type = $2
+    pct  = $6
+    sub(/%/, "", pct)
+
+    # Reconstruct mount point safely even if path contains spaces (fields 7..NF)
+    mnt = ""
+    for (i = 7; i <= NF; i++) {
+        mnt = (mnt == "" ? $i : mnt " " $i)
+    }
+
+    # Skip virtual, ephemeral, read-only optical, and snap/loopback filesystems
+    if (type ~ /^(tmpfs|devtmpfs|squashfs|iso9660|udf|overlay|aufs|proc|sysfs|cgroup.*|devpts|mqueue|hugetlbfs|debugfs|tracefs|securityfs|pstore|efivarfs|bpf|fuse\.snapfuse|nsfs|ramfs|autofs)$/) next
+    if (fs ~ /^\/dev\/(loop|sr|fd|ram)/) next
+    if (pct !~ /^[0-9]+$/) next
+
+    print pct "|" mnt
+}' | while IFS='|' read -r percentUsed mountPoint; do
+
     alertMessage=""
     syslogLevel=""
 
     if [ "$percentUsed" -ge 90 ]; then
         alertMessage="CRITICAL: Drive $mountPoint is currently at ${percentUsed}% used capacity! This is above the 90% threshold! Immediate action is required to free up space."
-        syslogLevel="emerg"
+        # Use crit instead of emerg so rsyslog omusrmsg does not double-wall the terminal
+        syslogLevel="crit"
     elif [ "$percentUsed" -ge 80 ]; then
         alertMessage="WARNING: Drive $mountPoint is currently at ${percentUsed}% used capacity. This is above the 80% threshold! Please consider freeing up space soon."
         syslogLevel="warning"
@@ -42,29 +121,29 @@ df -P | grep '^/dev/' | while read -r line; do
     fi
 
     if [ -n "$alertMessage" ]; then
-        logger -t "CCDC_Disk_Monitor" -p "user.$syslogLevel" "$alertMessage"
-        echo "$alertMessage" | wall
+        if command -v logger >/dev/null 2>&1; then
+            logger -t "CCDC_Disk_Monitor" -p "user.$syslogLevel" "$alertMessage"
+        fi
+        broadcast_alert "$alertMessage"
     fi
 done
 
 # 3. Interactive Testing Instructions
-# Only print if running in an interactive terminal (prevents cron job spam)
 if [ -t 1 ]; then
-    echo -e "\n\e[36m=======================================================================\e[0m"
-    echo -e "\e[36m                  DISK MONITOR TESTING INSTRUCTIONS                    \e[0m"
-    echo -e "\e[36m=======================================================================\e[0m"
-    echo -e "To test the thresholds, instantly fill disk space with a dummy file:"
-    echo -e "  \e[33msudo fallocate -l 30G /dummy.img\e[0m"
-    echo -e "  *(Adjust '30G' based on your free space to reach 50%, 80%, or 90%)"
-    echo -e ""
-    echo -e "Run this script again to trigger the alert, then reclaim your space:"
-    echo -e "  \e[33msudo rm /dummy.img\e[0m"
-    echo -e ""
-    echo -e "To capture screenshot evidence of the syslog alert for the inject:"
-    echo -e "  \e[33msudo grep \"CCDC_Disk_Monitor\" /var/log/syslog\e[0m"
-    echo -e "  *(Use /var/log/messages instead on RHEL/CentOS/Fedora systems)"
-    echo -e ""
-    echo -e "To capture screenshot evidence of the CronJob set up properly for the inject:"
-    echo -e "  \e[33msudo crontab -l\e[0m"
-    echo -e "\e[36m=======================================================================\e[0m\n"
+    printf "\n\033[36m=======================================================================\033[0m\n"
+    printf "\033[36m                  DISK MONITOR TESTING INSTRUCTIONS                    \033[0m\n"
+    printf "\033[36m=======================================================================\033[0m\n"
+    printf "To test thresholds, fill disk space with a dummy file (ext4/xfs/btrfs):\n"
+    printf "  \033[33msudo fallocate -l 10G /dummy.img\033[0m\n"
+    printf "  *(Fallback for ZFS/Alpine/older FS: \033[33msudo dd if=/dev/zero of=/dummy.img bs=1M count=10240 status=progress\033[0m)\n\n"
+    printf "Run this script again to trigger the alert, then reclaim space:\n"
+    printf "  \033[33msudo rm -f /dummy.img\033[0m\n\n"
+    printf "Capture screenshot evidence of the log alert for the inject:\n"
+    printf "  * systemd/journald (Debian 12+, Fedora, Arch, Ubuntu, RHEL):\n"
+    printf "    \033[33msudo journalctl -t CCDC_Disk_Monitor --no-pager\033[0m\n"
+    printf "  * Traditional syslog (Ubuntu/Debian or RHEL/Rocky/Alpine):\n"
+    printf "    \033[33msudo grep \"CCDC_Disk_Monitor\" /var/log/syslog /var/log/messages 2>/dev/null\033[0m\n\n"
+    printf "Capture screenshot evidence of the CronJob:\n"
+    printf "  \033[33msudo crontab -l\033[0m\n"
+    printf "\033[36m=======================================================================\033[0m\n\n"
 fi
