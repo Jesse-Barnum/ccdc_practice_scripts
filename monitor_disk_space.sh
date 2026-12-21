@@ -1,10 +1,7 @@
 #!/bin/sh
 
 # ==============================================================================
-# SYNOPSIS
-#   Universal cross-distro disk space monitor (POSIX /bin/sh).
-#   Self-installs to /usr/local/sbin, enables cron across systemd/OpenRC/SysV,
-#   and triggers terminal broadcasts + syslog/journald alerts at 50%, 80%, 90%.
+# triggers terminal broadcasts + syslog/journald alerts at 50%, 80%, 90%.
 # ==============================================================================
 
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
@@ -61,7 +58,7 @@ else
     printf "\033[33mWarning: No cron implementation found! Install cronie/cron for scheduled persistence.\033[0m\n" >&2
 fi
 
-# Reliable terminal broadcast (handles missing wall AND modern utmp-less SSH pts sessions)
+# terminal broacast
 broadcast_alert() {
     msg="$1"
     host=$(hostname 2>/dev/null || uname -n)
@@ -77,14 +74,13 @@ broadcast_alert() {
     done
     wait
 
-    # Fallback to wall if no writable pts/tty character devices were matched
+    # Fallback to wall
     if [ "$sent_pts" -eq 0 ] && command -v wall >/dev/null 2>&1; then
         printf "%s\n" "$msg" | wall 2>/dev/null
     fi
 }
 
-# 2. Disk Monitoring Logic (df -PT works identically on GNU coreutils and BusyBox)
-# Filters out virtual, memory, optical/ISO, and Ubuntu Snap squashfs/loop mounts
+# 2. Disk Monitoring Logic (df -PT)
 df -PT 2>/dev/null | awk 'NR > 1 {
     fs   = $1
     type = $2
@@ -97,7 +93,7 @@ df -PT 2>/dev/null | awk 'NR > 1 {
         mnt = (mnt == "" ? $i : mnt " " $i)
     }
 
-    # Skip virtual, ephemeral, read-only optical, and snap/loopback filesystems
+ 
     if (type ~ /^(tmpfs|devtmpfs|squashfs|iso9660|udf|overlay|aufs|proc|sysfs|cgroup.*|devpts|mqueue|hugetlbfs|debugfs|tracefs|securityfs|pstore|efivarfs|bpf|fuse\.snapfuse|nsfs|ramfs|autofs)$/) next
     if (fs ~ /^\/dev\/(loop|sr|fd|ram)/) next
     if (pct !~ /^[0-9]+$/) next
@@ -128,7 +124,7 @@ df -PT 2>/dev/null | awk 'NR > 1 {
     fi
 done
 
-# 3. Interactive Testing Instructions
+# 3.  Testing Instructions
 if [ -t 1 ]; then
     printf "\n\033[36m=======================================================================\033[0m\n"
     printf "\033[36m                  DISK MONITOR TESTING INSTRUCTIONS                    \033[0m\n"
