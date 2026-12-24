@@ -2,10 +2,10 @@
 .SYNOPSIS
     Configures persistent Password and Account Lockout Policies on DCs or Local Machines.
 .DESCRIPTION
-    - On a Domain Controller: Updates GptTmpl.inf inside the Default Domain Policy GPO in SYSVOL,
+- On a Domain Controller: Updates GptTmpl.inf inside the Default Domain Policy GPO in SYSVOL,
       increments the GPO version in GPT.INI and Active Directory so changes persist across GPO
       refreshes, and propagates settings to both AD domain accounts and bound member SAM databases.
-    - On a Member/Standalone Machine: Applies a validated secedit .inf template to the local SAM.
+- On a Member/Standalone Machine: Applies a validated secedit .inf template to the local SAM.
 #>
 
 # Require Administrator privileges
@@ -133,13 +133,25 @@ if ($isDC) {
 
     $templatePath = Join-Path $env:TEMP "CustomSecPol_$([guid]::NewGuid().ToString('N')).inf"
     $logPath      = Join-Path $env:TEMP "secedit_apply.log"
+    $keepLog      = $false
 
     try {
         Set-InfSystemAccess -FilePath $templatePath -Settings $PolicySettings
 
-        secedit.exe /configure /db "$env:windir\security\database\secedit.sdb" /cfg $templatePath /areas SECURITYPOLICY /log $logPath /quiet
+        if (-not (Test-Path $templatePath) -or (Get-Item $templatePath).Length -eq 0) {
+            throw "Generated security template is missing or empty: $templatePath"
+        }
 
-        if ($LASTEXITCODE -ne 0) {
+        secedit.exe /configure /db "$env:windir\security\database\secedit.sdb" /cfg "$templatePath" /areas SECURITYPOLICY /log "$logPath" /quiet
+
+        $logText = if (Test-Path $logPath) { Get-Content -Path $logPath -Raw } else { "" }
+        $isSyntaxDump = $logText -match "The syntax of this command is:"
+
+        if ($isSyntaxDump) {
+            $keepLog = $true
+            Write-Warning "secedit rejected the CLI arguments and wrote usage text to: $logPath"
+        } elseif ($LASTEXITCODE -ne 0) {
+            $keepLog = $true
             Write-Warning "secedit exited with code $LASTEXITCODE. Inspect log at: $logPath"
         } else {
             gpupdate.exe /force /target:computer | Out-Null
@@ -148,5 +160,8 @@ if ($isDC) {
         }
     } finally {
         Remove-Item -Path $templatePath -Force -ErrorAction SilentlyContinue
+        if (-not $keepLog -and (Test-Path $logPath) -and ($LASTEXITCODE -eq 0)) {
+            Remove-Item -Path $logPath -Force -ErrorAction SilentlyContinue
+        }
     }
 }
