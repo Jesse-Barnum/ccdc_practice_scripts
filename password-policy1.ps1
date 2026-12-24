@@ -132,6 +132,7 @@ if ($isDC) {
     Write-Host "Standalone or member machine detected. Applying Local Security Policy..." -ForegroundColor Cyan
 
     $templatePath = Join-Path $env:TEMP "CustomSecPol_$([guid]::NewGuid().ToString('N')).inf"
+    $dbPath       = Join-Path $env:TEMP "secedit_$([guid]::NewGuid().ToString('N')).sdb"
     $logPath      = Join-Path $env:TEMP "secedit_apply.log"
     $keepLog      = $false
 
@@ -142,7 +143,16 @@ if ($isDC) {
             throw "Generated security template is missing or empty: $templatePath"
         }
 
-        secedit.exe /configure /db "$env:windir\security\database\secedit.sdb" /cfg "$templatePath" /areas SECURITYPOLICY /log "$logPath" /quiet
+        $seceditArgs = @(
+            "/configure",
+            "/db", $dbPath,
+            "/cfg", $templatePath,
+            "/overwrite",
+            "/areas", "SECURITYPOLICY",
+            "/log", $logPath
+        )
+
+        & "$env:SystemRoot\System32\secedit.exe" @seceditArgs
 
         $logText = if (Test-Path $logPath) { Get-Content -Path $logPath -Raw } else { "" }
         $isSyntaxDump = $logText -match "The syntax of this command is:"
@@ -160,6 +170,7 @@ if ($isDC) {
         }
     } finally {
         Remove-Item -Path $templatePath -Force -ErrorAction SilentlyContinue
+        Remove-Item -Path $dbPath, "$dbPath.jfm" -Force -ErrorAction SilentlyContinue
         if (-not $keepLog -and (Test-Path $logPath) -and ($LASTEXITCODE -eq 0)) {
             Remove-Item -Path $logPath -Force -ErrorAction SilentlyContinue
         }
