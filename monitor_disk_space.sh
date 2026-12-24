@@ -30,7 +30,7 @@ chmod 755 "$INSTALL_PATH"
 ensure_cron_running() {
     if command -v systemctl >/dev/null 2>&1; then
         for svc in cron crond cronie; do
-            if systemctl list-unit-files "${svc}.service" >/dev/null 2>&1 || [ -f "/lib/systemd/system/${svc}.service" ] || [ -f "/usr/lib/systemd/system/${svc}.service" ]; then
+            if systemctl cat "${svc}.service" >/dev/null 2>&1; then
                 systemctl enable --now "$svc" >/dev/null 2>&1
                 break
             fi
